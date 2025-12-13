@@ -1,0 +1,707 @@
+
+############################################################
+# PAPER 4 ("pyramid paper")
+#  1) Pull temp tables from SQL (or read RDS)
+#  2) Clean cancer timing (diagnosis after end-date => no cancer)
+#  3) Merge covariates into PSA tests
+#  4) Build cohorts:
+#       - first PSA cohort (40–90)
+#       - first PSA cohort excluding PSA before start
+#       - first PSA among those with >=2 PSA tests
+#       - sensitivity: first PSA >= 2010
+#  5) Baseline tables, PPV/NPV, Cox models + LRTs
+#  6) KM plots + KM tables (by age within PSA)
+#  7) Gleason cleaning & high/low grade outcomes
+#  8) Gleason distribution plots (full vs 2010)
+############################################################
+
+##==========================================================
+## 0) Libraries
+##==========================================================
+library(dplyr)
+library(tidyr)
+library(forcats)
+library(stringr)
+library(survival)
+library(survminer)
+library(broom)
+library(ggplot2)
+library(openxlsx)
+library(lubridate)
+library(data.table)
+
+##==========================================================
+## 1) Pull from SQL (TEMP TABLES) OR readRDS fallback
+##==========================================================
+
+# --- SQL route (uncomment if using DB connection) ---
+# samp_all_men   <- dbReadTable(con, "##kc_all_men")
+# samp_psa_tests <- dbReadTable(con, "##kc_samp_psa_tests1")
+
+# --- RDS route (use this if already saved) ---
+# setwd("/home/cig-RS04-kcollins/R/paper 3")
+# samp_all_men   <- readRDS("samp_all_men.rds")
+# samp_psa_tests <- readRDS("samp_psa_tests.rds")
+
+##==========================================================
+## 2)  prostate cancer: diagnosis must be <= ex_date
+##==========================================================
+samp_all_men1 <- samp_all_men %>%
+  mutate(
+    first_diagnosis = as.Date(first_diagnosis),
+    ex_date         = as.Date(ex_date),
+    prostate_cancer = ifelse(!is.na(first_diagnosis) & !is.na(ex_date) & first_diagnosis > ex_date,
+                             "No", prostate_cancer),
+    first_diagnosis = ifelse(!is.na(first_diagnosis) & !is.na(ex_date) & first_diagnosis > ex_date,
+                             NA, first_diagnosis)
+  )
+
+table(samp_all_men$prostate_cancer, useNA = "ifany")
+table(samp_all_men1$prostate_cancer, useNA = "ifany")
+
+saveRDS(samp_all_men1, "samp_all_men1.rds")
+
+##==========================================================
+## 3) Merge covariates into samp_psa_tests
+##==========================================================
+samp_psa_tests <- samp_psa_tests %>%
+  left_join(
+    samp_all_men1 %>%
+      select(
+        patid, kc_start_date, ex_date, bi_date, age_at_start, first_diagnosis,
+        fh, follow_up_years, imd, region_label, prostate_cancer, eth1,
+        Gleason_Combined, Gleason_Primary, Gleason_Secondary, Stage_Best
+      ),
+    by = "patid"
+  )
+
+##==========================================================
+## 4) Derived fields: age_range_psa + psa_range + follow-up days
+##==========================================================
+
+samp_psa_tests <- samp_psa_tests %>%
+  mutate(
+    psa_date = as.Date(psa_date),
+    ex_date  = as.Date(ex_date),
+
+    age_range_psa = case_when(
+      age_psa1 >= 40 & age_psa1 <= 44 ~ "40-44",
+      age_psa1 >= 45 & age_psa1 <= 49 ~ "45-49",
+      age_psa1 >= 50 & age_psa1 <= 54 ~ "50-54",
+      age_psa1 >= 55 & age_psa1 <= 59 ~ "55-59",
+      age_psa1 >= 60 & age_psa1 <= 64 ~ "60-64",
+      age_psa1 >= 65 & age_psa1 <= 69 ~ "65-69",
+      age_psa1 >= 70 & age_psa1 <= 74 ~ "70-74",
+      age_psa1 >= 75 & age_psa1 <= 79 ~ "75-79",
+      age_psa1 >= 80 & age_psa1 <= 84 ~ "80-84",
+      age_psa1 >= 85                  ~ "85+",
+      TRUE                            ~ NA_character_
+    ),
+
+    psa_range = case_when(
+      value < 1                    ~ "<1",
+      value >= 1 & value <= 1.999  ~ "1-1.9",
+      value >= 2 & value <= 2.999  ~ "2-2.9",
+      value >= 3 & value <= 3.999  ~ "3-3.9",
+      value >= 4 & value <= 4.999  ~ "4-4.9",
+      value >= 5                   ~ "5+",
+      TRUE                         ~ NA_character_
+    )
+  )
+
+# data.table assignment you had: convert to data.table safely
+setDT(samp_psa_tests)
+samp_psa_tests[, followup_days_frompsa := as.numeric(ex_date - psa_date)]
+
+##==========================================================
+## 5) Data checks (keep but don’t overwrite object repeatedly)
+##==========================================================
+invalid_psa_after_dx <- samp_psa_tests %>%
+  filter(!is.na(first_diagnosis) & psa_date > as.Date(first_diagnosis))
+
+invalid_psa_after_end <- samp_psa_tests %>%
+  filter(!is.na(ex_date) & psa_date > ex_date)
+
+invalid_dx_after_end <- samp_psa_tests %>%
+  filter(!is.na(first_diagnosis) & !is.na(ex_date) & as.Date(first_diagnosis) > ex_date)
+
+rm(invalid_psa_after_dx, invalid_psa_after_end, invalid_dx_after_end)
+
+##==========================================================
+## 6) Cohort restriction: age 40–90 at PSA
+##==========================================================
+psa_40_90 <- samp_psa_tests %>%
+  filter(age_psa1 >= 40 & age_psa1 <= 90)
+
+##==========================================================
+## 7) FIRST PSA cohort (one row per person)
+##==========================================================
+psa_kap_first1 <- psa_40_90 %>%
+  group_by(patid) %>%
+  slice_min(psa_date, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(
+    time  = followup_days_frompsa / 365.25,
+    # event variable should be 0/1:
+    event = case_when(
+      prostate_cancer %in% c("Yes", "1", 1) ~ 1L,
+      prostate_cancer %in% c("No",  "0", 0) ~ 0L,
+      TRUE ~ as.integer(as.character(prostate_cancer))
+    )
+  )
+
+saveRDS(psa_kap_first1, "psa_kap_first1.rds")
+
+##==========================================================
+## 8) Exclude PSA-before-start patients (your “exclude_ids” step)
+##    - assumes you have psa_before_start already built
+##==========================================================
+# saveRDS(psa_before_start, "psa_before_start.rds")
+
+exclude_ids <- psa_before_start %>% distinct(patid)
+
+psa_kap_first_updated <- psa_kap_first1 %>%
+  filter(!patid %in% exclude_ids$patid)
+
+saveRDS(psa_kap_first_updated, "psa_kap_first_updated.rds")
+
+##==========================================================
+## 10) Gleason cleaning rules 
+##==========================================================
+psa_kap_first1 <- psa_kap_first1 %>%
+  mutate(
+    Gleason_Combined1 = case_when(
+      !is.na(Gleason_Combined) & !is.na(Stage_Best) &
+        Gleason_Combined > 10 & Stage_Best == 4 ~ as.integer(10),
+
+      !is.na(Gleason_Combined) & !is.na(Gleason_Secondary) &
+        Gleason_Combined > 10 & Gleason_Secondary %in% c(7, 8) ~ as.integer(7),
+
+      Gleason_Combined == 18 ~ as.integer(9),
+      Gleason_Combined == 1  ~ as.integer(6),   # your rule
+
+      patid == 494265451191   ~ as.integer(6),
+      patid == 1527739250608  ~ as.integer(7),
+
+      TRUE ~ as.integer(Gleason_Combined)
+    )
+  )
+
+# Define gleason category used throughout your script
+psa_kap_first1 <- psa_kap_first1 %>%
+  mutate(
+    gleason = case_when(
+      event == 0 ~ "no cancer",
+      event == 1 & !is.na(Gleason_Combined1) & Gleason_Combined1 <= 6 ~ "<=6",
+      event == 1 & !is.na(Gleason_Combined1) & Gleason_Combined1 >= 7 ~ ">=7",
+      event == 1 &  is.na(Gleason_Combined1) ~ "unknown",
+      TRUE ~ NA_character_
+    ),
+    event_highgrade = ifelse(gleason == ">=7", 1L, 0L),
+    event_lowgrade  = ifelse(gleason == "<=6", 1L, 0L)
+  )
+
+
+##==========================================================
+## 11) Baseline table helper 
+##==========================================================
+make_baseline_table <- function(df, use_imd5 = FALSE) {
+
+  df <- df %>%
+    mutate(
+      psa_range = factor(psa_range, levels = c("<1","1-1.9","2-2.9","3-3.9","4-4.9","5+"))
+    )
+
+  total_patients <- df %>%
+    count(psa_range) %>%
+    pivot_wider(names_from = psa_range, values_from = n, values_fill = 0) %>%
+    mutate(Row = "Number of patients",
+           Total = rowSums(across(-Row))) %>%
+    relocate(Row)
+
+  follow_up <- df %>%
+    group_by(psa_range) %>%
+    summarise(
+      med = median(time, na.rm = TRUE),
+      q1  = quantile(time, 0.25, na.rm = TRUE),
+      q3  = quantile(time, 0.75, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(value = sprintf("%.1f (%.1f–%.1f)", med, q1, q3)) %>%
+    select(psa_range, value) %>%
+    pivot_wider(names_from = psa_range, values_from = value) %>%
+    mutate(Row = "Follow-up from PSA", Total = "") %>%
+    relocate(Row, Total)
+
+  age_tbl <- df %>%
+    group_by(age_range_psa, psa_range) %>%
+    summarise(n = n(), .groups="drop") %>%
+    pivot_wider(names_from = psa_range, values_from = n, values_fill=0) %>%
+    mutate(Total = rowSums(across(-age_range_psa)),
+           Row = as.character(age_range_psa)) %>%
+    select(Row, everything(), -age_range_psa)
+
+  eth_tbl <- df %>%
+    group_by(eth1, psa_range) %>%
+    summarise(n = n(), .groups="drop") %>%
+    pivot_wider(names_from = psa_range, values_from = n, values_fill=0) %>%
+    mutate(Total = rowSums(across(-eth1)),
+           Row = as.character(eth1)) %>%
+    select(Row, everything(), -eth1)
+
+  if (use_imd5) {
+    df <- df %>% mutate(imd5 = ((as.integer(imd) - 1) %/% 4) + 1)
+    imd_tbl <- df %>%
+      group_by(imd5, psa_range) %>%
+      summarise(n = n(), .groups="drop") %>%
+      pivot_wider(names_from = psa_range, values_from = n, values_fill=0) %>%
+      mutate(Total = rowSums(across(-imd5)),
+             Row = as.character(imd5)) %>%
+      select(Row, everything(), -imd5)
+  } else {
+    imd_tbl <- df %>%
+      group_by(imd, psa_range) %>%
+      summarise(n = n(), .groups="drop") %>%
+      pivot_wider(names_from = psa_range, values_from = n, values_fill=0) %>%
+      mutate(Total = rowSums(across(-imd)),
+             Row = as.character(imd)) %>%
+      select(Row, everything(), -imd)
+  }
+
+  region_tbl <- df %>%
+    group_by(region_label, psa_range) %>%
+    summarise(n = n(), .groups="drop") %>%
+    pivot_wider(names_from = psa_range, values_from = n, values_fill=0) %>%
+    mutate(Total = rowSums(across(-region_label)),
+           Row = as.character(region_label)) %>%
+    select(Row, everything(), -region_label)
+
+  fh_tbl <- df %>%
+    group_by(fh, psa_range) %>%
+    summarise(n = n(), .groups="drop") %>%
+    pivot_wider(names_from = psa_range, values_from = n, values_fill=0) %>%
+    mutate(Total = rowSums(across(-fh)),
+           Row = as.character(fh)) %>%
+    select(Row, everything(), -fh)
+
+  cancer_tbl <- df %>%
+    group_by(event, psa_range) %>%
+    summarise(n = n(), .groups="drop") %>%
+    pivot_wider(names_from = psa_range, values_from = n, values_fill=0) %>%
+    mutate(Total = rowSums(across(-event)),
+           Row = as.character(event)) %>%
+    select(Row, everything(), -event)
+
+  gleason_tbl <- df %>%
+    filter(!is.na(gleason), gleason != "no cancer") %>%
+    group_by(gleason, psa_range) %>%
+    summarise(n = n(), .groups="drop") %>%
+    pivot_wider(names_from = psa_range, values_from = n, values_fill=0) %>%
+    mutate(Total = rowSums(across(-gleason)),
+           Row = paste0("Gleason ", as.character(gleason))) %>%
+    select(Row, everything(), -gleason)
+
+  bind_rows(total_patients, follow_up, age_tbl, eth_tbl, region_tbl, imd_tbl, fh_tbl, cancer_tbl, gleason_tbl)
+}
+
+baseline_table_updated <- make_baseline_table(psa_kap_first_updated, use_imd5 = FALSE)
+
+##==========================================================
+## 12) PPV / NPV functions 
+##==========================================================
+make_ppv <- function(df) {
+  out <- df %>%
+    group_by(psa_range) %>%
+    summarise(
+      total_patients = n(),
+      any_cancer     = sum(event == 1, na.rm = TRUE),
+      gleason7plus   = sum(event_highgrade == 1, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      `PPV (any prostate cancer)` = paste0(round(100 * any_cancer / total_patients, 0), "%"),
+      `PPV (Gleason ≥7)`          = paste0(round(100 * gleason7plus / total_patients, 0), "%")
+    )
+
+  bind_rows(
+    out,
+    tibble(
+      psa_range = "Total",
+      total_patients = sum(out$total_patients),
+      any_cancer     = sum(out$any_cancer),
+      gleason7plus   = sum(out$gleason7plus),
+      `PPV (any prostate cancer)` = "",
+      `PPV (Gleason ≥7)` = ""
+    )
+  )
+}
+
+make_ppv_npv <- function(df) {
+  out <- df %>%
+    group_by(psa_range) %>%
+    summarise(
+      total_patients = n(),
+      any_cancer     = sum(event == 1, na.rm = TRUE),
+      gleason7plus   = sum(event_highgrade == 1, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      `PPV (any prostate cancer)` = paste0(round(100 * any_cancer / total_patients, 0), "%"),
+      `PPV (Gleason ≥7)`          = paste0(round(100 * gleason7plus / total_patients, 0), "%"),
+      `NPV (any prostate cancer)` = paste0(round(100 * (1 - any_cancer/total_patients), 0), "%"),
+      `NPV (Gleason ≥7)`          = paste0(round(100 * (1 - gleason7plus/total_patients), 0), "%")
+    )
+
+  bind_rows(
+    out,
+    tibble(
+      psa_range = "Total",
+      total_patients = sum(out$total_patients),
+      any_cancer     = sum(out$any_cancer),
+      gleason7plus   = sum(out$gleason7plus),
+      `PPV (any prostate cancer)` = "",
+      `PPV (Gleason ≥7)` = "",
+      `NPV (any prostate cancer)` = "",
+      `NPV (Gleason ≥7)` = ""
+    )
+  )
+}
+
+ppv_updated <- make_ppv(psa_kap_first_updated)
+
+## Sensitivity: follow-up >= 5y, >=10y (using time)
+ppv_5years  <- make_ppv(psa_kap_first1 %>% filter(time >= 5))
+ppv_10years <- make_ppv(psa_kap_first1 %>% filter(time >= 10))
+
+## Appendix: PPV+NPV for updated cohort with time >= 10
+ppv_npv_updated <- make_ppv_npv(psa_kap_first_updated %>% filter(time >= 10))
+
+##==========================================================
+## 13) Kaplan–Meier plots 
+##==========================================================
+km_fit_first_updated <- survfit(Surv(time, event) ~ psa_range, data = psa_kap_first_updated)
+
+big_km_updated <- ggsurvplot(
+  km_fit_first_updated,
+  data = psa_kap_first_updated,
+  conf.int = TRUE,
+  pval = TRUE,
+  risk.table = TRUE,
+  xlab = "Years",
+  ylab = "Cancer-free survival probability",
+  title = "Time to prostate cancer by PSA category (first PSA cohort)",
+  ggtheme = theme_minimal(base_size = 18),
+  ylim = c(0.5, 1),
+  risk.table.height = 0.35,
+  risk.table.y.text = FALSE,
+  legend = "top",
+  risk.table.fontsize = 6
+)
+
+logrank_test <- survdiff(Surv(time, event) ~ psa_range, data = psa_kap_first_updated)
+pval_lr <- 1 - pchisq(logrank_test$chisq, df = length(logrank_test$n) - 1)
+
+big_km_updated$plot <- big_km_updated$plot +
+  theme(
+    legend.spacing.y = unit(1, "cm"),
+    legend.text = element_text(size = 18),
+    legend.title = element_text(size = 20)
+  ) +
+  annotate("text", x = 7, y = 0.52,
+           label = paste0("Log-rank p = ", format.pval(pval_lr, digits = 2, eps = 1e-4)),
+           size = 6)
+
+print(big_km_updated)
+
+## High-grade / low-grade KM (full first cohort)
+km_fit_highgrade <- survfit(Surv(time, event_highgrade) ~ psa_range, data = psa_kap_first1)
+km_fit_lowgrade  <- survfit(Surv(time, event_lowgrade)  ~ psa_range, data = psa_kap_first1)
+
+##==========================================================
+## 14) KM tables by age within PSA (full cohort)
+##==========================================================
+psa_order <- c("<1","1-1.9","2-2.9","3-3.9","4-4.9","5+")
+age_order <- c("40-44","45-49","50-54","55-59","60-64","65-69","70-74","75-79","80-84","85+")
+
+psa_kap_first1 <- psa_kap_first1 %>%
+  mutate(
+    psa_range     = factor(psa_range, levels = psa_order),
+    age_range_psa = factor(age_range_psa, levels = age_order)
+  )
+
+age_range_tables <- list()
+
+for (psa in levels(na.omit(psa_kap_first1$psa_range))) {
+
+  data_subset <- psa_kap_first1 %>% filter(psa_range == psa)
+
+  km_fit <- survfit(Surv(time, event) ~ age_range_psa, data = data_subset)
+  km_sum <- summary(km_fit, times = 0:10)
+
+  km_df <- data.frame(
+    time          = km_sum$time,
+    age_range_psa = sub("^age_range_psa=", "", km_sum$strata),
+    survival      = km_sum$surv,
+    lower_ci      = km_sum$lower,
+    upper_ci      = km_sum$upper,
+    check.names   = FALSE
+  ) %>%
+    mutate(
+      age_range_psa = factor(age_range_psa, levels = age_order),
+      survival_pct  = round(survival * 100, 1),
+      lower_pct     = round(lower_ci * 100, 1),
+      upper_pct     = round(upper_ci * 100, 1),
+      Survival_CI   = paste0(survival_pct, "% (", lower_pct, "–", upper_pct, ")")
+    ) %>%
+    arrange(time, age_range_psa) %>%
+    select(time, age_range_psa, Survival_CI) %>%
+    pivot_wider(names_from = age_range_psa, values_from = Survival_CI) %>%
+    arrange(time)
+
+  age_range_tables[[paste0("PSA_", psa)]] <- km_df
+}
+
+write.xlsx(age_range_tables, file = "KM_Tables_By_PSA_RangeCS.xlsx", asTable = TRUE)
+
+##==========================================================
+## 15) KM plots appendix: by AGE group (loop)
+##==========================================================
+age_groups <- sort(unique(psa_kap_first1$age_range_psa))
+plots_by_age <- list()
+
+for (ag in age_groups) {
+
+  dat_ag <- psa_kap_first1 %>% filter(age_range_psa == ag)
+  km_fit_ag <- survfit(Surv(time, event) ~ psa_range, data = dat_ag)
+
+  logrank_ag <- survdiff(Surv(time, event) ~ psa_range, data = dat_ag)
+  pval_ag <- 1 - pchisq(logrank_ag$chisq, df = length(logrank_ag$n) - 1)
+
+  p <- ggsurvplot(
+    km_fit_ag,
+    data = dat_ag,
+    conf.int = TRUE,
+    pval = FALSE,
+    risk.table = TRUE,
+    xlab = "Years",
+    ylab = "Cancer-free survival probability",
+    title = paste0("Time to prostate cancer by PSA category\nAge group: ", ag),
+    ggtheme = theme_minimal(base_size = 18),
+    ylim = c(0.5, 1),
+    risk.table.height = 0.35,
+    risk.table.y.text = FALSE,
+    legend = "top",
+    risk.table.fontsize = 6
+  )
+
+  p$plot <- p$plot +
+    theme(
+      legend.spacing.y = unit(1, "cm"),
+      legend.text = element_text(size = 18),
+      legend.title = element_text(size = 20)
+    ) +
+    annotate("text", x = 7, y = 0.52,
+             label = paste0("Log-rank p = ", format.pval(pval_ag, digits = 2, eps = 1e-4)),
+             size = 6)
+
+  plots_by_age[[as.character(ag)]] <- p
+}
+
+##==========================================================
+## 16) COX MODELS (updated cohort) + LRTs
+##==========================================================
+cox_data_overall <- psa_kap_first_updated %>%
+  mutate(
+    region_label = fct_explicit_na(factor(region_label), na_level = "Unknown"),
+    imd          = fct_explicit_na(factor(imd),          na_level = "Unknown"),
+    eth1         = fct_explicit_na(factor(eth1),         na_level = "Unknown"),
+
+    psa_range     = relevel(factor(psa_range), ref = "<1"),
+    age_range_psa = relevel(factor(age_range_psa), ref = "60-64"),
+    eth1          = relevel(eth1, ref = "White"),
+    region_label  = relevel(region_label, ref = "South East")
+  )
+
+# Age-only clustered
+cox_model_age_only <- coxph(
+  Surv(time, event) ~ psa_range + age_range_psa + cluster(pracid),
+  data = cox_data_overall,
+  ties = "efron"
+)
+summary(cox_model_age_only)
+
+# LRTs: non-clustered versions
+model_both_nocluster <- coxph(Surv(time, event) ~ psa_range + age_range_psa, data = cox_data_overall)
+model_no_psa_nocluster <- coxph(Surv(time, event) ~ age_range_psa, data = cox_data_overall)
+model_no_age_nocluster <- coxph(Surv(time, event) ~ psa_range, data = cox_data_overall)
+
+anova(model_no_psa_nocluster, model_both_nocluster, test = "LRT")
+anova(model_no_age_nocluster, model_both_nocluster, test = "LRT")
+
+# Multivariable clustered
+cox_model <- coxph(
+  Surv(time, event) ~ psa_range + age_range_psa + eth1 + region_label + imd,
+  data = cox_data_overall,
+  cluster = pracid
+)
+summary(cox_model)
+
+# LRTs for multivariable: non-clustered
+cox_model_nocluster <- coxph(Surv(time, event) ~ psa_range + age_range_psa + eth1 + region_label + imd,
+                             data = cox_data_overall)
+
+model_no_psa    <- coxph(Surv(time, event) ~ age_range_psa + eth1 + region_label + imd, data = cox_data_overall)
+model_no_age    <- coxph(Surv(time, event) ~ psa_range + eth1 + region_label + imd, data = cox_data_overall)
+model_no_eth    <- coxph(Surv(time, event) ~ psa_range + age_range_psa + region_label + imd, data = cox_data_overall)
+model_no_region <- coxph(Surv(time, event) ~ psa_range + age_range_psa + eth1 + imd, data = cox_data_overall)
+model_no_imd    <- coxph(Surv(time, event) ~ psa_range + age_range_psa + eth1 + region_label, data = cox_data_overall)
+
+anova(model_no_psa,    cox_model_nocluster, test = "LRT")
+anova(model_no_age,    cox_model_nocluster, test = "LRT")
+anova(model_no_eth,    cox_model_nocluster, test = "LRT")
+anova(model_no_region, cox_model_nocluster, test = "LRT")
+anova(model_no_imd,    cox_model_nocluster, test = "LRT")
+
+# High-grade clustered
+cox_model_high <- coxph(
+  Surv(time, event_highgrade) ~ psa_range + age_range_psa + eth1 + region_label + imd,
+  data = cox_data_overall,
+  cluster = pracid
+)
+summary(cox_model_high)
+
+##==========================================================
+## 17) Forest plot for clustered Cox models (any vs high-grade)
+##==========================================================
+tidy_both <- bind_rows(
+  broom::tidy(cox_model,      exponentiate = TRUE, conf.int = TRUE) %>% mutate(Outcome = "Any prostate cancer"),
+  broom::tidy(cox_model_high, exponentiate = TRUE, conf.int = TRUE) %>% mutate(Outcome = "High-grade (Gleason ≥7)")
+) %>%
+  filter(!is.na(estimate), !is.na(conf.low), !is.na(conf.high)) %>%
+  mutate(
+    term_clean = case_when(
+      str_detect(term, "^psa_range1") ~ "PSA 1–1.9",
+      str_detect(term, "^psa_range2") ~ "PSA 2–2.9",
+      str_detect(term, "^psa_range3") ~ "PSA 3–3.9",
+      str_detect(term, "^psa_range4") ~ "PSA 4–4.9",
+      str_detect(term, "^psa_range5") ~ "PSA ≥5",
+      str_detect(term, "^age_range_psa40") ~ "Age 40–44",
+      str_detect(term, "^age_range_psa45") ~ "Age 45–49",
+      str_detect(term, "^age_range_psa50") ~ "Age 50–54",
+      str_detect(term, "^age_range_psa55") ~ "Age 55–59",
+      str_detect(term, "^age_range_psa65") ~ "Age 65–69",
+      str_detect(term, "^age_range_psa70") ~ "Age 70–74",
+      str_detect(term, "^age_range_psa75") ~ "Age 75–79",
+      str_detect(term, "^age_range_psa80") ~ "Age 80–84",
+      str_detect(term, "^age_range_psa85") ~ "Age 85+",
+      str_detect(term, "^eth1Asian") ~ "Asian",
+      str_detect(term, "^eth1Black") ~ "Black",
+      str_detect(term, "^eth1Mixed") ~ "Mixed",
+      str_detect(term, "^eth1Other") ~ "Other",
+      str_detect(term, "^eth1South_Asian") ~ "South Asian",
+      str_detect(term, "^eth1Unknown") ~ "Unknown ethnicity",
+      str_detect(term, "East Midlands") ~ "East Midlands",
+      str_detect(term, "East of England") ~ "East of England",
+      str_detect(term, "London") ~ "London",
+      str_detect(term, "North East") ~ "North East",
+      str_detect(term, "North West") ~ "North West",
+      str_detect(term, "South West") ~ "South West",
+      str_detect(term, "West Midlands") ~ "West Midlands",
+      str_detect(term, "Yorkshire") ~ "Yorkshire & Humber",
+      str_detect(term, "Unknown") ~ "Unknown region",
+      TRUE ~ term
+    ),
+    group = case_when(
+      str_starts(term_clean, "PSA") ~ "PSA",
+      str_starts(term_clean, "Age") ~ "Age",
+      term_clean %in% c("Asian","Black","Mixed","Other","South Asian","Unknown ethnicity") ~ "Ethnicity",
+      term_clean %in% c("London","East Midlands","East of England","North East","North West",
+                        "South West","West Midlands","Yorkshire & Humber","Unknown region") ~ "Region",
+      TRUE ~ "Other"
+    )
+  )
+
+ggplot(tidy_both, aes(x = estimate, y = term_clean, color = group)) +
+  geom_point(size = 2.8) +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.18) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  scale_x_log10() +
+  facet_grid(group ~ Outcome, scales = "free_y", space = "free_y") +
+  labs(
+    x = "Hazard Ratio (log scale)",
+    y = NULL,
+    title = "Adjusted hazard ratios by baseline PSA, age, ethnicity, region and deprivation",
+    subtitle = "References: PSA <1 ng/mL; Age 60–64; Ethnicity White; Region South East; IMD 1 (least deprived)",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 16) +
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.text.y = element_text(face = "bold"),
+    legend.position = "none"
+  )
+
+##==========================================================
+## 18) Sensitivity cohort: first PSA >= 2010
+##==========================================================
+sens_cohort_2010 <- psa_kap_first1 %>%
+  mutate(psa_date = as.Date(psa_date),
+         first_diagnosis = as.Date(first_diagnosis)) %>%
+  filter(psa_date >= as.Date("2010-01-01"))
+
+saveRDS(sens_cohort_2010, "sens_cohort_2010.rds")
+
+# Gleason distribution by cohort (full vs 2010)
+make_long <- function(df, cohort_label) {
+  df %>%
+    select(psa_range, gleason) %>%
+    mutate(gleason = factor(gleason, levels = c("no cancer", "<=6", ">=7", "unknown"))) %>%
+    count(psa_range, gleason) %>%
+    group_by(psa_range) %>%
+    mutate(pct = 100 * n / sum(n), cohort = cohort_label) %>%
+    ungroup()
+}
+
+gleason_long <- bind_rows(
+  make_long(sens_cohort_2010, "PSA ≥2010 cohort"),
+  make_long(psa_kap_first1,   "Full cohort")
+)
+
+gleason_long_plot <- gleason_long %>%
+  mutate(
+    gleason = recode(gleason, "<=6" = "≤6", ">=7" = "≥7"),
+    gleason = factor(gleason, levels = c("no cancer", "≤6", "≥7", "unknown")),
+    psa_range = factor(psa_range, levels = psa_order)
+  )
+
+ggplot(gleason_long_plot, aes(x = psa_range, y = pct, fill = gleason)) +
+  geom_bar(stat = "identity", position = "stack", width = 0.7) +
+  facet_wrap(~ cohort, ncol = 1) +
+  scale_y_continuous(labels = function(x) paste0(x, "%")) +
+  labs(
+    x = "PSA category (ng/mL)",
+    y = "Percentage within PSA category",
+    title = "Distribution of Gleason grade by PSA level and cohort",
+    subtitle = "Comparison of full cohort vs. those first tested ≥2010"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.major.x = element_blank(),
+    strip.text = element_text(face = "bold", size = 14)
+  ) +
+  coord_cartesian(ylim = c(0, 50))
+
+##==========================================================
+## 19) Save key outputs
+##==========================================================
+saveRDS(baseline_table_updated, "baseline_table_updated.rds")
+saveRDS(baseline_table_two,     "baseline_table_two.rds")
+
+saveRDS(ppv_updated,        "ppv_updated.rds")
+saveRDS(ppv_5years,         "ppv_5years.rds")
+saveRDS(ppv_10years,        "ppv_10years.rds")
+saveRDS(ppv_npv_updated,    "ppv_npv_updated_time10.rds")
+
+saveRDS(cox_model,          "cox_model_clustered_any.rds")
+saveRDS(cox_model_high,     "cox_model_clustered_highgrade.rds")
