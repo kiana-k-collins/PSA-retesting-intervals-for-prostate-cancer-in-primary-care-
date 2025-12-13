@@ -1,194 +1,92 @@
 /* =============================================================================
-Chapter 4 — Data cleaning pipeline (SQL Server)
-
-This file stitches together your code blocks in a logical order for GitHub.
-
-Key outputs created in this script:
-- ##HES_C61            : earliest HES prostate cancer date (ICD10 C61*)
-- ##CPRD_C61           : earliest CPRD prostate cancer date (medcodes)
-- ##NCRAS_totalC61     : earliest NCRAS prostate cancer date (C61)
-- ##gleason            : NCRAS Gleason + stage + earliest dx date (cohort1)
-- ##total_C61          : combined first diagnosis (NCRAS first, else earliest HES/CPRD)
-- ##CPRD               : base CPRD patient table with dates + imd + region
-- ##CPRD_men           : men only
-- ##CPRDoneyear        : men with >= 1 year follow-up
-- ##CPRDoneyear_cancer : cohort with diagnosis joined on
-- ##CPRD_final         : final cohort with incident outcome within follow-up
-- ##psa_tests          : PSA tests (2000–2018) censored at diagnosis/end
-- ##validpsa           : PSA tests restricted to [enterdate, enddate]
-- ##CPRD_ethnicity     : CPRD ethnicity (most recent obsdate)
-- ##HES_ethnicity      : HES ethnicity (most common; ties random)
-- kc_psa.psa_symptoms1 : symptom records within 0–90 days before PSA
-
-
-============================================================================= */
+MASTER SQL PIPELINE — Population (men), ethnicity, C61 outcome, PSA tests
+Output tables for downstream analysis:
+  1) kc_psa.all_men_cancer
+  2) kc_psa.psa_tests_overall1
 
 --------------------------------------------------------------------------------
--- 0) Quick baseline count 
+-- A) HES date-of-death proxy -> ##HES_dod
+--    MUST run before POPULATION TOTAL block (because it LEFT JOINs ##HES_dod)
 --------------------------------------------------------------------------------
-SELECT count (distinct patid) from [CPRD_Blotted].[dbo].[Patient]
 
---------------------------------------------------------------------------------
--- 1) HES prostate cancer diagnosis sources (ICD10 C61*) -> ##HES_C61
---------------------------------------------------------------------------------
---HES diagnosis episodes
-SELECT *
-into ##epi
-  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_diagnosis_epi_22_001798_dm_em]
-  where icd  like 'C61%'
+/****** Script for SelectTopNRows command from SSMS  ******/
 
-  --HES diagnosis hospital
-  SELECT *
-  into ##hosp
-  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_diagnosis_hosp_22_001798_dm_em]
-    where icd  like 'C61%'
+--8k distinct
+SELECT 
+distinct e_patid, min(ccdisdate) as min_ddate_hes 
+  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_ccare_22_001798_dm_em]
+  where ccdisstat IN (8, 9, 10, 11) 
+  group by e_patid;
 
---HES PRimary diagnosis 
-SELECT *
-into ##prim
-  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_primary_diag_hosp_22_001798_dm_em]
-  where icd_primary like 'C61%'
+SELECT 
+distinct e_patid, min(discharged) as min_ddate_hes 
+  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_ccare_22_001798_dm_em]
+  where ccdisstat IN (8, 9, 10, 11) 
+  group by e_patid;
 
-  --HES clinical (OP) — you extract this, but do not use it in ##HES_C61 below
-SELECT *
-into ##clinical
-  FROM [CPRD_Blotted].[dbo].[e_aurum_hesop_clinical_22_001798_dm_em]
-  where (diag_01 like 'C61%' ) or (diag_02 like 'C61%' ) or (diag_03 like 'C61%' ) or (diag_04 like 'C61%' ) or
-  (diag_05 like 'C61%' ) or (diag_06 like 'C61%' ) or (diag_07 like 'C61%' ) or (diag_08 like 'C61%' ) or
-  (diag_09 like 'C61%' ) or (diag_10 like 'C61%' ) or (diag_11 like 'C61%' ) or (diag_12 like 'C61%' ) 
+--306k 298k distinct
+SELECT distinct e_patid, min(discharged) as min_ddate_hes
+  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_episodes_22_001798_dm_em]
+  where [dismeth] = 4
+  group by e_patid;
 
+--300k -- distinct pats 299.942k
+SELECT distinct e_patid, min(discharged) as min_ddate_hes
+  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_hospital_22_001798_dm_em]
+  where [dismeth] = 4
+  group by e_patid;
 
-  --CAUSE OF DEATH ONS (mentions C61*) — QC extract (not used downstream here)
-  SELECT *
-  FROM [CPRD_Blotted].[dbo].[e_aurum_death_patient_22_001798_dm]
-  where (casuse like 'C61%' )or (casuse1 like 'C61%' )or (casuse2 like 'C61%' )or (casuse3 like 'C61%' )or 
-  (casuse4 like 'C61%' )or (casuse5 like 'C61%' )or (casuse6 like 'C61%' )or (casuse7 like 'C61%' )or 
-  (casuse8 like 'C61%' )or (casuse9 like 'C61%' )or (casuse10 like 'C61%' )or (casuse11 like 'C61%' )or 
-  (casuse12 like 'C61%' )or (casuse13 like 'C61%' )or (casuse14 like 'C61%' )or (casuse15 like 'C61%' )
+-- MATERIALISE: combined patient-level HES death-date proxy
+IF OBJECT_ID('tempdb..##HES_dod','U') IS NOT NULL DROP TABLE ##HES_dod;
 
-  -- QC (you had this UNION chain in your snippet; kept as-is)
-  SELECT  * from ##clinical 
-
-  union all 
-  SELECT e_patid, epistart as cancer_date from ##epi 
-  union all 
-  SELECT e_patid, admidate as cancer_date from ##hosp 
-  union all 
-  SELECT e_patid, admidate as cancer_date from ##prim 
-
-  -- Patient-level earliest HES prostate cancer date
-  drop table  ##HES_C61
-  SELECT e_patid as patid, MIN(cancer_date) AS min_cancer_date
-  into ##HES_C61
+SELECT
+    e_patid,
+    MIN(min_ddate_hes) AS min_ddate_hes
+into ##HES_dod
 FROM (
-    SELECT e_patid, epistart AS cancer_date FROM ##epi
+    SELECT 
+        e_patid,
+        MIN(ccdisdate) AS min_ddate_hes
+    FROM [CPRD_Blotted].[dbo].[e_aurum_hes_ccare_22_001798_dm_em]
+    WHERE ccdisstat IN (8, 9, 10, 11)
+    GROUP BY e_patid
+
     UNION ALL
-    SELECT e_patid, admidate AS cancer_date FROM ##hosp
+
+    SELECT 
+        e_patid,
+        MIN(discharged) AS min_ddate_hes
+    FROM [CPRD_Blotted].[dbo].[e_aurum_hes_ccare_22_001798_dm_em]
+    WHERE ccdisstat IN (8, 9, 10, 11)
+    GROUP BY e_patid
+
     UNION ALL
-    SELECT e_patid, admidate AS cancer_date FROM ##prim
-) AS combined_data
+
+    SELECT 
+        e_patid,
+        MIN(discharged) AS min_ddate_hes
+    FROM [CPRD_Blotted].[dbo].[e_aurum_hes_episodes_22_001798_dm_em]
+    WHERE dismeth = 4
+    GROUP BY e_patid
+
+    UNION ALL
+
+    SELECT 
+        e_patid,
+        MIN(discharged) AS min_ddate_hes
+    FROM [CPRD_Blotted].[dbo].[e_aurum_hes_hospital_22_001798_dm_em]
+    WHERE dismeth = 4
+    GROUP BY e_patid
+) AS combined_dates
 GROUP BY e_patid;
 
-SELECT * from ##HES_C61
-order by 1
-
 --------------------------------------------------------------------------------
--- 2) CPRD prostate cancer diagnosis (medcodes) -> ##CPRD_C61
---------------------------------------------------------------------------------
-SELECT distinct (patid), min (obsdate) as min_cancer_diagnosis 
-into ##CPRD_C61
-from [CPRD_Blotted].[dbo].[Observation]
-where medcodeid in
-('5352541000006110'
-,'5352561000006114'
-,'5352571000006119'
-,'6052511000006110'
-,'6052531000006116'
-,'6052541000006114'
-,'1490806016'
-,'6331111000006112'
-,'1490807013'
-,'6331141000006111'
-,'1488634012'
-,'722361000006115'
-,'6616721000006113'
-,'6616731000006111'
-,'6616751000006116'
-,'6616761000006119'
-,'1227569012'	  
-,'1717461000000112'
-,'7085791000006110'
-,'906971000006110')
-group by patid
-
-SELECT * from ##CPRD_C61 where patid = '100157851009'
-
---------------------------------------------------------------------------------
--- 3) NCRAS prostate cancer diagnosis + Gleason -> ##NCRAS_totalC61, ##gleason
---------------------------------------------------------------------------------
-drop table ##NCRAS_C61_group1
-SELECT distinct e_PATid, Site_ICD10_o2_3Char, min (DiagnosisDateBest) min_diagnosis
-into ##NCRAS_C61_group1
-  FROM [CPRD_Blotted].[dbo].[Aurum_CR_Tumour_Cohort1_22_001798]
-  where Site_ICD10_o2_3Char like 'C61%'
-  group by e_PatId, Site_ICD10_o2_3Char
-
-  SELECT distinct e_PATid, Site_ICD10_o2_3Char, min (DiagnosisDateBest) min_diagnosis
-into ##NCRAS_C61_group2
-  FROM [CPRD_Blotted].[dbo].[Aurum_CR_Tumour_Cohort2_22_001798]
-  where Site_ICD10_o2_3Char like 'C61%' 
-  group by e_PatId, Site_ICD10_o2_3Char
-
-  SELECT count (distinct e_patid) from ##NCRAS_C61_group2
-
-SELECT e_PATid, Site_ICD10_o2_3Char, min_diagnosis
-INTO ##NCRAS_C61_1
-From (
-SELECT e_PATid, Site_ICD10_o2_3Char, min_diagnosis
-FROM ##NCRAS_C61_group1
-UNION 
-SELECT e_PATid, Site_ICD10_o2_3Char, min_diagnosis
-FROM ##NCRAS_C61_group2 ) as combined
-
--- NOTE: this references ##NCRAS_totalC61 before it is created; kept as-is
-SELECT  e_Patid, count (*)
-from ##NCRAS_totalC61
-group by e_Patid
-HAVING COUNT (*) > 1
-
-SELECT * from 
-##NCRAS_C61_1 
-where e_Patid in ('1625354951217'
-,'908201950110'
-,'855810850092'
-,'1169128050140'
-,'631772250176'
-,'644711851296'
-,'1214344351186'
-,'2691925650844'
-,'1014452151044') 
-order by 1
-
-SELECT distinct e_PATid as patid, min (min_diagnosis) as min_cancer_date
-into ##NCRAS_totalC61
-from ##NCRAS_C61_1 
-group by  e_PATid
-
-SELECT distinct e_PatId as patid, Stage_Best, Gleason_Primary, Gleason_Secondary, Gleason_Combined, min (DiagnosisDateBest) min_ncras_diagnosis
-into ##gleason
-  FROM [CPRD_Blotted].[dbo].[Aurum_CR_Tumour_Cohort1_22_001798]
-  where Site_ICD10_o2_3Char like 'C61%'
-  group by e_PatId, Stage_Best, Gleason_Primary, Gleason_Secondary, Gleason_Combined
-
-  SELECT count (distinct patid) from ##gleason
-
---------------------------------------------------------------------------------
--- 4) Build base CPRD cohort -> ##CPRD
+-- B) POPULATION TOTAL -> ##kc_all_men
 --------------------------------------------------------------------------------
 
-SELECT count (*) from ##CPRD -- 28,462,369 
-SELECT count (*) from ##CPRD -- 28,462,369
+--------------------------POPULATION TOTAL ---------------------------------------
 
+drop table ##CPRD_men;
 SELECT
     c.patid,
     c.pracid,
@@ -199,11 +97,11 @@ SELECT
     c.cprd_ddate,
     d.lcd AS cprd_lcd,
     f.dod AS ons_ddate,
-	g.min_ddate_hes as hes_ddate,
+    g.min_ddate_hes as hes_ddate,
     e.e2019_imd_20 AS imd,
     d.region,
-	CAST(CONCAT(c.yob, '-07-01') AS DATE) as kc_birthday 
-	INTO ##CPRD
+    CAST(CONCAT(c.yob, '-07-01') AS DATE) as kc_birthday 
+    INTO ##CPRD_men
 FROM
     [CPRD_Blotted].[dbo].[Patient] c
 JOIN
@@ -213,9 +111,14 @@ JOIN
 LEFT JOIN
     [CPRD_Blotted].[dbo].[e_aurum_death_patient_22_001798_dm] f ON c.patid = f.e_patid
 LEFT JOIN  ##HES_dod g on g.e_patid = c.patid 
+WHERE
+    c.gender = 1;
 
--- make overall_ddate 
-ALTER TABLE ##CPRD
+SELECT * from ##CPRD_men
+where (hes_ddate is not null and ons_ddate is null) and hes_ddate != cprd_ddate;
+
+--CHANGE DD_DATE TO THIS - ONS first then earlest between hes and cprd from HES_deathdate file 
+ALTER TABLE ##CPRD_men
 ADD overall_ddate AS (
     CASE 
         WHEN ons_ddate IS NOT NULL THEN ons_ddate
@@ -228,346 +131,95 @@ ADD overall_ddate AS (
     END
 );
 
-SELECT count (distinct pracid) from ##CPRD -- 1442 
-SELECT * from ##CPRD where cprd_lcd is null and overall_ddate is null and cprd_end_date is null 
-
-ALTER TABLE ##CPRD ADD enddate date;
-
-UPDATE c
-SET enddate = v.enddate
-FROM ##CPRD AS c
-CROSS APPLY (
-  SELECT MIN(d) AS enddate
-  FROM (VALUES
-          (c.cprd_end_date),
-          (c.cprd_lcd),
-          (c.overall_ddate),
-          (CAST('2018-12-31' AS date))
-       ) AS dd(d)
-) AS v;
-
-ALTER TABLE ##CPRD ADD enterdate date;
-
-UPDATE cy
-SET enterdate = v.enterdate
-FROM ##CPRD AS cy
-CROSS APPLY (SELECT DATEADD(year, 18, cy.kc_birthday) AS bday18) AS x
-CROSS APPLY (
-  SELECT MAX(d) AS enterdate
-  FROM (VALUES
-          (cy.cprd_start_date),
-          (CAST('2000-01-01' AS date)),
-          (x.bday18)
-       ) AS dates(d)
-) AS v;
-
-SELECT * From ##CPRD where  enterdate >= enddate and gender = '1';
-
-drop table ##CPRD_men
-SELECT * into ##CPRD_men 
-from ##CPRD 
-where gender = '1'
-
-SELECT * from ##CPRD_men where yob >= 2001
-SELECT * from ##CPRD_men where datediff(day, enterdate, enddate) < 365
-SELECT * from ##CPRDoneyear where yob > 2000
-
-SELECT * into ##CPRDoneyear from ##CPRD_men  
-where DATEDIFF(day, enterdate, enddate) >= 365
-
-SELECT count(*) from ##CPRDoneyear -- 10,289,802
-
---------------------------------------------------------------------------------
--- 5) Combined first diagnosis date across NCRAS/HES/CPRD -> ##total_C61
---------------------------------------------------------------------------------
-SELECT
-    COALESCE(n.patid, h.patid, c.patid) AS patid,
-    CASE 
-        WHEN n.min_diagnosis IS NOT NULL 
-             THEN n.min_diagnosis
-        WHEN h.min_cancer_date IS NOT NULL 
-             AND c.min_cancer_diagnosis IS NOT NULL 
-             THEN CASE WHEN h.min_cancer_date <= c.min_cancer_diagnosis 
-                       THEN h.min_cancer_date 
-                       ELSE c.min_cancer_diagnosis END
-        WHEN h.min_cancer_date IS NOT NULL 
-             THEN h.min_cancer_date
-        WHEN c.min_cancer_diagnosis IS NOT NULL 
-             THEN c.min_cancer_diagnosis
-        ELSE NULL
-    END AS first_diagnosis
-INTO ##total_C61
-FROM (
-    SELECT e_patid AS patid, min_diagnosis 
-    FROM ##NCRAS_C61_group2
-) n
-FULL OUTER JOIN ##HES_C61 h   ON h.patid = n.patid
-FULL OUTER JOIN ##CPRD_C61 c  ON c.patid = COALESCE(n.patid, h.patid)
-WHERE (
-        CASE 
-            WHEN n.min_diagnosis IS NOT NULL THEN n.min_diagnosis
-            WHEN h.min_cancer_date IS NOT NULL AND c.min_cancer_diagnosis IS NOT NULL
-                 THEN CASE WHEN h.min_cancer_date <= c.min_cancer_diagnosis 
-                           THEN h.min_cancer_date 
-                           ELSE c.min_cancer_diagnosis END
-            WHEN h.min_cancer_date IS NOT NULL THEN h.min_cancer_date
-            WHEN c.min_cancer_diagnosis IS NOT NULL THEN c.min_cancer_diagnosis
-            ELSE NULL
-        END
-      ) BETWEEN '2000-01-01' AND '2018-12-31';
-
-drop table ##CPRD_18_cancer
+------------
+drop table ##CPRD_men_updated;
 SELECT 
-    c.*,
-    t.first_diagnosis
-	into ##CPRDoneyear_cancer
-FROM ##CPRDoneyear c
-LEFT JOIN ##total_C61 t
-    ON c.patid = t.patid;
+    CPRD_men.*, 
+    Region.Description AS region_label 
+    into ##CPRD_men_updated
+FROM 
+    ##CPRD_men CPRD_men
+LEFT JOIN 
+    [CPRD_Lookups_Blotted].[dbo].[Region] Region ON Region.regionid = FLOOR(CPRD_men.region);
 
-SELECT top 10* from ##CPRDoneyear_cancer where first_diagnosis > enddate 
+SELECT count (*) from ##CPRD_men_updated;
 
-drop table ##CPRD_final
-IF OBJECT_ID('tempdb..##CPRD_final','U') IS NOT NULL DROP TABLE ##CPRD_final;
+-- get rid of ##CPRD_men
+drop table ##CPRD_men;
 
-SELECT
-    c.*,
-    CASE 
-        WHEN t.first_diagnosis IS NOT NULL
-             AND t.first_diagnosis >= c.enterdate
-             AND t.first_diagnosis <= c.enddate
-        THEN t.first_diagnosis
-        ELSE NULL
-    END AS first_diagnosis1,
-    CASE 
-        WHEN t.first_diagnosis IS NOT NULL
-             AND t.first_diagnosis >= c.enterdate
-             AND t.first_diagnosis <= c.enddate
-        THEN 1 ELSE 0
-    END AS prostate_cancer
-INTO ##CPRD_final
-FROM ##CPRDoneyear_cancer c
-LEFT JOIN ##total_C61 t
-  ON c.patid = t.patid
-WHERE NOT (t.first_diagnosis IS NOT NULL AND t.first_diagnosis < c.enterdate);
+-- add age18 
+ALTER TABLE ##CPRD_men_updated
+ADD age18 AS DATEADD(YEAR, 18, kc_birthday);
 
-SELECT count (*) 
-from ##CPRD_final
-where first_diagnosis is not null 
-
---------------------------------------------------------------------------------
--- 6) PSA extraction + dedup -> ##psa_tests, ##validpsa
---------------------------------------------------------------------------------
-drop table ##psa_tests
-
-SELECT DISTINCT
-    cf.patid,
-    cf.yob,
-    cf.pracid,
-    a.obsdate AS psa_date,
-    a.value,
-    a.numunitid,
-    b.Term,
-    CAST(CONCAT(cf.yob, '-07-01') AS date) AS kc_birthday
-INTO ##psa_tests
-FROM ##CPRD_final AS cf
-JOIN [CPRD_Blotted].[dbo].[Observation] AS a
-  ON a.patid = cf.patid
-JOIN [CPRD_Lookups_Blotted].[dbo].[EMISMedicalDictionary] AS b
-  ON a.medcodeid = b.medcodeid
-LEFT JOIN [CPRD_Lookups_Blotted].[dbo].[NumUnit] AS e
-  ON e.numunitid = a.numunitid
-WHERE a.medcodeid IN (
-  '258297014','258298016','499600012','1227407014','203251000006119',
-  '301581000006117','1061061000000114','1822111000006119','1890971000006115',
-  '2337391000000118','2362661000000113','3532361000006114','3532371000006119',
-  '3532381000006116','3532391000006118','4078821000006110','4078831000006113',
-  '6564621000006116','8323551000006111','8323561000006113','8411821000006115'
-)
-  AND a.obsdate BETWEEN '2000-01-01' AND '2018-12-31'
-  AND cf.gender = 1
-  AND a.value IS NOT NULL
-  AND a.obsdate <= COALESCE(cf.first_diagnosis1, cf.enddate);
-
-SELECT count  (distinct patid) from ##psa_tests
-
-SELECT distinct patid, psa_date, COUNT(*) as num_entries
-FROM ##psa_tests
-GROUP BY patid, psa_date
-HAVING COUNT(*) > 1
-order by 3
-
-SELECT * from ##psa_tests where value < 0.1
-
-drop table #groups_with_nonzero
-SELECT patid, psa_date
-INTO #groups_with_nonzero
-FROM ##psa_tests
-GROUP BY patid, psa_date
-HAVING 
-    SUM(CASE WHEN value > 0 THEN 1 ELSE 0 END) > 0
-AND SUM(CASE WHEN value = 0 THEN 1 ELSE 0 END) > 0;
-
-DELETE t
-FROM ##psa_tests t
-JOIN #groups_with_nonzero g
-  ON g.patid = t.patid AND g.psa_date = t.psa_date
-WHERE t.value = 0.000;
-
-SELECT @@ROWCOUNT AS zeros_deleted;
-
-drop table #groups_pref_and_null
-SELECT patid, psa_date
-INTO #groups_pref_and_null
-FROM ##psa_tests
-GROUP BY patid, psa_date
-HAVING 
-    SUM(CASE WHEN numunitid IN ('283','233','230','193','454','1897','1625','666','1185') THEN 1 ELSE 0 END) > 0
-AND SUM(CASE WHEN numunitid IS NULL THEN 1 ELSE 0 END) > 0;
-
-DELETE t
-FROM ##psa_tests AS t
-JOIN #groups_pref_and_null AS g
-  ON g.patid = t.patid AND g.psa_date = t.psa_date
-WHERE t.numunitid IS NULL;
-
-SELECT @@ROWCOUNT AS null_unit_rows_deleted;
-
-WITH d AS (
-  SELECT
-    *,
-    ROW_NUMBER() OVER (
-      PARTITION BY patid, psa_date, value
-      ORDER BY (SELECT 0)
-    ) AS rn
-  FROM ##psa_tests
-)
-DELETE FROM d
-WHERE rn > 1;
-
-SELECT @@ROWCOUNT AS rows_deleted;
-
-drop table #groups_pref_vs_other
-SELECT patid, psa_date
-INTO #groups_pref_vs_other
-FROM ##psa_tests
-GROUP BY patid, psa_date
-HAVING 
-    SUM(CASE WHEN numunitid IN (283,233,230,193,454,1897,1625,666,1185) THEN 1 ELSE 0 END) > 0
-AND SUM(CASE WHEN numunitid IS NOT NULL 
-              AND numunitid NOT IN (283,233,230,193,454,1897,1625,666,1185) THEN 1 ELSE 0 END) > 0;
-
-DELETE t
-FROM ##psa_tests AS t
-JOIN #groups_pref_vs_other AS g
-  ON g.patid = t.patid AND g.psa_date = t.psa_date
-WHERE t.numunitid IS NOT NULL
-  AND t.numunitid NOT IN (283,233,230,193,454,1897,1625,666,1185);
-
-SELECT @@ROWCOUNT AS non_preferred_unit_rows_deleted;
-
-;WITH RankedTests AS (
-    SELECT
-        *,
-        COUNT(*) OVER (PARTITION BY patid, psa_date) AS cnt,
-        ROW_NUMBER() OVER (PARTITION BY patid, psa_date ORDER BY value) AS rn_value,
-        ROW_NUMBER() OVER (PARTITION BY patid, psa_date ORDER BY NEWID()) AS rn_random
-    FROM ##psa_tests
-)
-, Marked AS (
-    SELECT *,
-        CASE
-            WHEN cnt = 3 AND rn_value = 2 THEN 1
-            WHEN cnt <> 3 AND rn_random = 1 THEN 1
-            ELSE 0
-        END AS keep_flag
-    FROM RankedTests
-)
-DELETE FROM Marked WHERE keep_flag = 0;
-
-SELECT @@ROWCOUNT AS rows_deleted;
-
-SELECT count (distinct patid) from ##psa_tests
-SELECT top 1 * from ##psa_tests
-
-drop table ##validpsa
-SELECT  a.patid, a.pracid, cprd_start_date, enddate, enterdate, first_diagnosis1,
-prostate_cancer, eth1, fh, region_label, age_entry_cat, psa_date, value, age_entry, a.kc_birthday
-into ##validpsa 
-from ##CPRD_final a 
-join ##psa_tests b on a.patid = b.patid  
-where psa_date >= enterdate and psa_date <= enddate
-
-SELECT count (*) From ##validpsa
-
---------------------------------------------------------------------------------
--- 7) Gleason “min per patient” table -> ##gleason_min
---------------------------------------------------------------------------------
-IF OBJECT_ID('tempdb..##gleason_min','U') IS NOT NULL DROP TABLE ##gleason_min;
-
-WITH ranked AS (
-  SELECT
-      g.*,
-      ROW_NUMBER() OVER (
-        PARTITION BY g.patid
-        ORDER BY 
-          g.min_ncras_diagnosis ASC,
-          CASE WHEN g.Stage_Best       IS NULL THEN 1 ELSE 0 END,
-          CASE WHEN g.Gleason_Primary  IS NULL THEN 1 ELSE 0 END
-      ) AS rn
-  FROM ##gleason g
-)
+-- make start and end dates 
 SELECT
     patid,
-    min_ncras_diagnosis,
-    Stage_Best,
-    Gleason_Primary,
-    Gleason_Secondary,
-    Gleason_Combined,
-    rn
-INTO ##gleason_min
-FROM ranked
-WHERE rn = 1;
+    pracid,
+    gender,
+    yob,
+    CASE
+        WHEN '2000-01-01' >= cprd_start_date AND '2000-01-01' >= age18 THEN '2000-01-01'
+        WHEN cprd_start_date >= '2000-01-01' AND cprd_start_date >= age18 THEN cprd_start_date
+        ELSE age18
+    END AS kc_start_date,
+    CASE
+        WHEN 
+            (cprd_end_date IS NOT NULL AND cprd_end_date <= '2018-12-31') 
+            OR 
+            (cprd_lcd IS NOT NULL AND cprd_lcd <= '2018-12-31') 
+            OR 
+            (overall_ddate IS NOT NULL AND overall_ddate <= '2018-12-31') 
+        THEN
+            CASE
+                WHEN cprd_end_date IS NOT NULL AND (cprd_lcd IS NULL OR cprd_end_date <= cprd_lcd) AND (overall_ddate IS NULL OR cprd_end_date <= overall_ddate) THEN cprd_end_date
+                WHEN cprd_lcd IS NOT NULL AND (overall_ddate IS NULL OR cprd_lcd <= overall_ddate) THEN cprd_lcd
+                ELSE overall_ddate
+            END
+        ELSE '2018-12-31'
+    END AS kc_end_date,
+    region,
+    imd,
+    cprd_start_date,
+    cprd_end_date,
+    cprd_ddate,
+    cprd_lcd,
+    ons_ddate,
+    overall_ddate,
+    age18,
+    region_label
+INTO ##kc_all_men
+FROM ##CPRD_men_updated;
+
+drop table ##CPRD_men_updated;
+
+-- add in follow up time - took 3 mins 
+ALTER TABLE ##kc_all_men
+ADD follow_up_days INT;
+
+UPDATE ##kc_all_men
+SET follow_up_days = DATEDIFF(day, kc_start_date, kc_end_date);
+
+--remove patients with less than a year registered - 3,144,390 
+DELETE FROM ##kc_all_men
+WHERE follow_up_days  <365;
 
 --------------------------------------------------------------------------------
--- 8) Family history + region label 
---------------------------------------------------------------------------------
-ALTER TABLE ##CPRD_final
-ADD fh NVARCHAR(3);
-
-UPDATE ##CPRD_final
-SET fh = 0;
-
-UPDATE a
-SET a.fh = 1
-FROM ##CPRD_final a
-JOIN [CPRD_Blotted].[dbo].[Observation] b ON a.patid = b.patid
-WHERE b.medcodeid = '2533391019';
-
-ALTER TABLE ##CPRD_final ADD region_label NVARCHAR(255);
-UPDATE ##CPRD_final
-SET region_label = NULL;
-
-UPDATE f
-SET f.region_label = COALESCE(r.Description, 'Unknown')
-FROM ##CPRD_final f
-LEFT JOIN [CPRD_Lookups_Blotted].[dbo].[Region] r
-    ON r.regionid = FLOOR(f.region);
-
---------------------------------------------------------------------------------
--- 9) Ethnicity
---    - CPRD: most recent ethnicity record (##CPRD_ethnicity)
---    - HES: most common ethnicity; ties resolved randomly (##HES_ethnicity)
+-- C) ETHNICITY inputs -> ##CPRD_ethnicity and ##HES_ethnicity
+--    MUST run BEFORE you do: UPDATE ##kc_all_men SET ethnicity = COALESCE(...)
 --------------------------------------------------------------------------------
 
-/****** Script for SelectTopNRows command from SSMS  ******/
+-- CPRD ethnicity extract -> ##CPRD_ethnicity (your code from stitched file, verbatim)
+-- NOTE: uses ##kc_all_men, which now exists.
+
 SELECT a.MedCodeId, patid, Eth19_2021
   FROM [CPRD_Lookups_Blotted].[dbo].[Ethnicity]a
   join [CPRD_Blotted].[dbo].[vw_Observation] b on b.MedCodeId = a.medcodeid
   Where patid in (Select patid from ##kc_all_men) 
-order by 1 
+order by 1;
 
-SELECT top 2 * from ##kc_all_men
+SELECT top 2 * from ##kc_all_men;
+
+IF OBJECT_ID('tempdb..##cprd_eth','U') IS NOT NULL DROP TABLE ##cprd_eth;
 
 SELECT  c.patid as patid, a.Eth19_2021 as ethnicity, obsdate, yob, kc_start_date, kc_end_date, overall_ddate, cprd_lcd, cprd_end_date
 into ##cprd_eth
@@ -599,16 +251,18 @@ where   b.medcodeid not in
 ,'6364801000006112'
 ,'6591901000006115'
 ,'6591911000006117'
-,'12009371000006110')
+,'12009371000006110');
 
 DELETE from ##cprd_eth
-where (year(obsdate) < yob)
+where (year(obsdate) < yob);
 
 DELETE from ##cprd_eth
-where obsdate IS NULL
+where obsdate IS NULL;
 
 DELETE from ##cprd_eth
-where (obsdate > cprd_lcd ) or (obsdate > cprd_end_date) or (obsdate > overall_ddate)
+where (obsdate > cprd_lcd ) or (obsdate > cprd_end_date) or (obsdate > overall_ddate);
+
+IF OBJECT_ID('tempdb..##CPRD_ethnicity','U') IS NOT NULL DROP TABLE ##CPRD_ethnicity;
 
 SELECT distinct a.patid, b.ethnicity
 into ##CPRD_ethnicity
@@ -619,11 +273,13 @@ FROM (
     FROM ##cprd_eth
     GROUP BY patid
 ) a
-JOIN ##cprd_eth b ON a.patid = b.patid AND a.latest_obsdate = b.obsdate
+JOIN ##cprd_eth b ON a.patid = b.patid AND a.latest_obsdate = b.obsdate;
 
-drop table ##cprd_eth
+drop table ##cprd_eth;
 
-drop table ##HES_ethnicity
+-- HES ethnicity (two versions; both kept verbatim, but second one overwrites the first)
+
+drop table ##HES_ethnicity;
 SELECT patid, ethnicity
 INTO ##HES_ethnicity
 FROM (
@@ -714,121 +370,416 @@ FROM MostCommonEthnicity
 WHERE rn = 1;
 
 --------------------------------------------------------------------------------
--- 10) Symptoms pipeline (depends on ##psa_tests_updated 
+-- D) Attach ethnicity to ##kc_all_men 
 --------------------------------------------------------------------------------
 
--- symptoms 
-SELECT  a.patid, 
-a.yob, a.pracid, a.psa_date, a.age_range_psa, a.kc_birthday, b.obsdate as obsdate, c.CleansedReadCode, c.Term, c.SnomedCTConceptId
-      ,c.SnomedCTDescriptionId, datediff(day, obsdate, psa_date) as dayss
-into kc_psa.psa_symptoms1
-from ##psa_tests_updated a 
-join [CPRD_Blotted].[dbo].[Observation] b on a.patid = b.patid
-join [CPRD_Lookups_Blotted].[dbo].[EMISMedicalDictionary] c on b.medcodeid = c.medcodeid
+-- add ethnicity 
+ALTER TABLE ##kc_all_men
+ADD ethnicity NVARCHAR(255);
 
-where (DATEDIFF(day, obsdate, psa_date) BETWEEN 0 AND 90 )
-and (obsdate between '1999-01-01' and '2020-12-31') 
+--this takes a while 4 mins 
+UPDATE km
+SET km.ethnicity = COALESCE(he.ethnicity, ce.ethnicity)
+FROM ##kc_all_men km
+LEFT JOIN ##HES_ethnicity he ON km.patid = he.patid
+LEFT JOIN ##CPRD_ethnicity ce ON km.patid = ce.patid;
 
-ALTER TABLE kc_psa.psa_symptoms1
-ADD symptom VARCHAR(255);
+select distinct ethnicity 
+from ##kc_all_men;
 
-UPDATE kc_psa.psa_symptoms1
-SET symptom = CASE
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'Back pain'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'Bone pain'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'Erectile dysfunction'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'fatigue'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'Lower urinary tract symptoms'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'nocturia'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'Other urinary tract symptoms'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'Urinary frequency'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'Urinary urgency'
-    WHEN SnomedCTConceptID IN
-    ( /* long list */ ) THEN 'UTI'
-ELSE Term  
-END 
+/* mapping comment block kept verbatim */
 
-drop table ##test_sym
-SELECT  distinct a.patid, psa_date, obsdate as symptom_date, symptom_group
-into ##test_sym
-from ##kc_all_men a 
-full join kc_psa.psa_symptoms1 b on a.patid = b.patid
-join CPRD_Blotted.dbo.kc_lookup c on c.SnomedCTConceptID = b.SnomedCTConceptId 
+ALTER TABLE ##kc_all_men
+ADD eth1 NVARCHAR(255);
 
-SELECT a.patid, a.yob, a.psa_date, a.value, a.kc_birthday, a.age_psa1, a.above_ref_thresh, c.symptom_date, c.symptom_group
-into ##final_sym
-FROM ##psa_tests_updated1 a
-LEFT JOIN ##test_sym c ON a.patid = c.patid AND (c.symptom_date IS NULL OR DATEDIFF(day, c.symptom_date, a.psa_date) BETWEEN 0 AND 90)
+UPDATE ##kc_all_men
+SET eth1 = CASE
+    WHEN ethnicity IN ('White','English, Welsh, Scottish, Northern Irish or British', 'Irish', 'Any other White background', 'Gypsy or Irish Traveller') THEN 'White'
+    WHEN ethnicity IN ( 'Chinese', 'Any other Asian background', 'Oth_Asian') THEN 'Asian'
+    WHEN ethnicity IN ('African', 'Caribbean', 'Bl_Afric', 'Bl_Carib', 'Bl_Other', 'Any other Black, Black British or Caribbean background') THEN 'Black'
+    WHEN ethnicity IN ('Mixed', 'White and Asian', 'White and Black African', 'White and Black Caribbean', 'Any other Mixed or multiple ethnic background') THEN 'Mixed'
+    WHEN ethnicity IN ( 'Other', 'Any other ethnic group', 'Roma','Arab') THEN 'Other'
+    WHEN ethnicity in ('Indian', 'Pakistani', 'Bangladeshi', 'Bangladesi') THEN 'South_Asian'
+    WHEN ethnicity IS NULL OR ethnicity = 'NULL' THEN 'Unknown'
+    ELSE 'Unknown/NULL'
+END;
 
-SELECT * from ##final_sym 
+SELECT count (patid), ethnicity
+from ##kc_all_men
+where eth1 = 'Asian'
+group by ethnicity;
 
-WITH RankedSymptoms AS (
+SELECT count (distinct patid) from ##kc_all_men; -- 10,775,687 man - 10,289,802
+SELECT * from ##kc_all_men;
+
+--------------------------------------------------------------------------------
+-- E) C61 OUTCOME SOURCES (HES, CPRD, NCRAS) -> ##total_C61
+--    MUST run BEFORE building ##kc_all_men_cancer and kc_psa.all_men_cancer
+--------------------------------------------------------------------------------
+
+-- HES C61 (your stitched-file code)
+IF OBJECT_ID('tempdb..##epi','U') IS NOT NULL DROP TABLE ##epi;
+SELECT *
+into ##epi
+  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_diagnosis_epi_22_001798_dm_em]
+  where icd  like 'C61%';
+
+IF OBJECT_ID('tempdb..##hosp','U') IS NOT NULL DROP TABLE ##hosp;
+SELECT *
+  into ##hosp
+  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_diagnosis_hosp_22_001798_dm_em]
+    where icd  like 'C61%';
+
+IF OBJECT_ID('tempdb..##prim','U') IS NOT NULL DROP TABLE ##prim;
+SELECT *
+into ##prim
+  FROM [CPRD_Blotted].[dbo].[e_aurum_hes_primary_diag_hosp_22_001798_dm_em]
+  where icd_primary like 'C61%';
+
+IF OBJECT_ID('tempdb..##clinical','U') IS NOT NULL DROP TABLE ##clinical;
+SELECT *
+into ##clinical
+  FROM [CPRD_Blotted].[dbo].[e_aurum_hesop_clinical_22_001798_dm_em]
+  where (diag_01 like 'C61%' ) or (diag_02 like 'C61%' ) or (diag_03 like 'C61%' ) or (diag_04 like 'C61%' ) or
+  (diag_05 like 'C61%' ) or (diag_06 like 'C61%' ) or (diag_07 like 'C61%' ) or (diag_08 like 'C61%' ) or
+  (diag_09 like 'C61%' ) or (diag_10 like 'C61%' ) or (diag_11 like 'C61%' ) or (diag_12 like 'C61%' );
+
+SELECT *
+  FROM [CPRD_Blotted].[dbo].[e_aurum_death_patient_22_001798_dm]
+  where (casuse like 'C61%' )or (casuse1 like 'C61%' )or (casuse2 like 'C61%' )or (casuse3 like 'C61%' )or 
+  (casuse4 like 'C61%' )or (casuse5 like 'C61%' )or (casuse6 like 'C61%' )or (casuse7 like 'C61%' )or 
+  (casuse8 like 'C61%' )or (casuse9 like 'C61%' )or (casuse10 like 'C61%' )or (casuse11 like 'C61%' )or 
+  (casuse12 like 'C61%' )or (casuse13 like 'C61%' )or (casuse14 like 'C61%' )or (casuse15 like 'C61%' );
+
+SELECT  * from ##clinical 
+union all 
+SELECT e_patid, epistart as cancer_date from ##epi 
+union all 
+SELECT e_patid, admidate as cancer_date from ##hosp 
+union all 
+SELECT e_patid, admidate as cancer_date from ##prim;
+
+IF OBJECT_ID('tempdb..##HES_C61','U') IS NOT NULL DROP TABLE ##HES_C61;
+SELECT e_patid as patid, MIN(cancer_date) AS min_cancer_date
+into ##HES_C61
+FROM (
+    SELECT e_patid, epistart AS cancer_date FROM ##epi
+    UNION ALL
+    SELECT e_patid, admidate AS cancer_date FROM ##hosp
+    UNION ALL
+    SELECT e_patid, admidate AS cancer_date FROM ##prim
+) AS combined_data
+GROUP BY e_patid;
+
+-- CPRD C61 medcodes
+IF OBJECT_ID('tempdb..##CPRD_C61','U') IS NOT NULL DROP TABLE ##CPRD_C61;
+
+SELECT distinct (patid), min (obsdate) as min_cancer_diagnosis 
+into ##CPRD_C61
+from [CPRD_Blotted].[dbo].[Observation]
+where medcodeid in
+('5352541000006110'
+,'5352561000006114'
+,'5352571000006119'
+,'6052511000006110'
+,'6052531000006116'
+,'6052541000006114'
+,'1490806016'
+,'6331111000006112'
+,'1490807013'
+,'6331141000006111'
+,'1488634012'
+,'722361000006115'
+,'6616721000006113'
+,'6616731000006111'
+,'6616751000006116'
+,'6616761000006119'
+,'1227569012'	  
+,'1717461000000112'
+,'7085791000006110'
+,'906971000006110')
+group by patid;
+
+-- NCRAS C61 + Gleason (your stitched-file code)
+IF OBJECT_ID('tempdb..##NCRAS_C61_group1','U') IS NOT NULL DROP TABLE ##NCRAS_C61_group1;
+drop table ##NCRAS_C61_group1;
+SELECT distinct e_PATid, Site_ICD10_o2_3Char, min (DiagnosisDateBest) min_diagnosis
+into ##NCRAS_C61_group1
+  FROM [CPRD_Blotted].[dbo].[Aurum_CR_Tumour_Cohort1_22_001798]
+  where Site_ICD10_o2_3Char like 'C61%'
+  group by e_PatId, Site_ICD10_o2_3Char;
+
+IF OBJECT_ID('tempdb..##NCRAS_C61_group2','U') IS NOT NULL DROP TABLE ##NCRAS_C61_group2;
+SELECT distinct e_PATid, Site_ICD10_o2_3Char, min (DiagnosisDateBest) min_diagnosis
+into ##NCRAS_C61_group2
+  FROM [CPRD_Blotted].[dbo].[Aurum_CR_Tumour_Cohort2_22_001798]
+  where Site_ICD10_o2_3Char like 'C61%' 
+  group by e_PatId, Site_ICD10_o2_3Char;
+
+SELECT count (distinct e_patid) from ##NCRAS_C61_group2;
+
+IF OBJECT_ID('tempdb..##NCRAS_C61_1','U') IS NOT NULL DROP TABLE ##NCRAS_C61_1;
+SELECT e_PATid, Site_ICD10_o2_3Char, min_diagnosis
+INTO ##NCRAS_C61_1
+From (
+SELECT e_PATid, Site_ICD10_o2_3Char, min_diagnosis
+FROM ##NCRAS_C61_group1
+UNION 
+SELECT e_PATid, Site_ICD10_o2_3Char, min_diagnosis
+FROM ##NCRAS_C61_group2 ) as combined;
+
+SELECT * from 
+##NCRAS_C61_1 
+where e_Patid in ('1625354951217'
+,'908201950110'
+,'855810850092'
+,'1169128050140'
+,'631772250176'
+,'644711851296'
+,'1214344351186'
+,'2691925650844'
+,'1014452151044') 
+order by 1;
+
+IF OBJECT_ID('tempdb..##NCRAS_totalC61','U') IS NOT NULL DROP TABLE ##NCRAS_totalC61;
+SELECT distinct e_PATid as patid, min (min_diagnosis) as min_cancer_date
+into ##NCRAS_totalC61
+from ##NCRAS_C61_1 
+group by  e_PATid;
+
+IF OBJECT_ID('tempdb..##gleason','U') IS NOT NULL DROP TABLE ##gleason;
+SELECT distinct e_PatId as patid, Stage_Best, Gleason_Primary, Gleason_Secondary, Gleason_Combined, min (DiagnosisDateBest) min_ncras_diagnosis
+into ##gleason
+  FROM [CPRD_Blotted].[dbo].[Aurum_CR_Tumour_Cohort1_22_001798]
+  where Site_ICD10_o2_3Char like 'C61%'
+  group by e_PatId, Stage_Best, Gleason_Primary, Gleason_Secondary, Gleason_Combined;
+
+SELECT count (distinct patid) from ##gleason;
+
+-- Combine NCRAS + HES + CPRD into first diagnosis -> ##total_C61 
+IF OBJECT_ID('tempdb..##total_C61','U') IS NOT NULL DROP TABLE ##total_C61;
+
+SELECT patid, MIN(min_diagnosis) AS first_diagnosis
+INTO ##total_C61 
+FROM (
+    SELECT e_patid AS patid, min_diagnosis 
+    FROM ##NCRAS_C61_group2  
+    union all 
+    SELECT patid, min_cancer_date as min_diagnosis 
+    from ##HES_C61
+    union all 
+    SELECT patid,  min_cancer_diagnosis  as min_diagnosis 
+    from ##CPRD_C61
+) AS CombinedData
+GROUP BY patid;
+
+SELECT * from  ##total_C61;
+
+--------------------------------------------------------------------------------
+-- F) Join C61 onto population -> ##kc_all_men_cancer 
+--------------------------------------------------------------------------------
+
+drop table ##kc_all_men_cancer;
+SELECT 
+    a.*,
+    CASE 
+        WHEN b.patid IS NOT NULL THEN 'Yes'
+        ELSE 'No'
+    END AS prostate_cancer,
+    b.first_diagnosis
+into ##kc_all_men_cancer
+FROM 
+    ##kc_all_men a
+LEFT JOIN 
+    (SELECT patid, first_diagnosis FROM ##total_C61) b
+ON a.patid = b.patid;
+
+--------------------------------------------------------------------------------
+-- G) CREATE FINAL TABLE 1: kc_psa.all_men_cancer 
+--------------------------------------------------------------------------------
+
+SELECT * 
+into kc_psa.all_men_cancer
+from ##kc_all_men_cancer;
+
+--------------------------------------------------------------------------------
+-- H) PSA TESTS pipeline -> ends in ##psa_tests_updated1
+--------------------------------------------------------------------------------
+
+------------------PSA TESTS---------------------------------------
+drop table ##psa_tests;
+SELECT distinct c.patid, 
+c.yob, c.pracid, obsdate as psa_date, value, a.numunitid, Term,
+CAST(CONCAT(c.yob, '-07-01') AS DATE) as kc_birthday 
+into ##psa_tests
+from [CPRD_Blotted].[dbo].[Observation] a 
+join [CPRD_Lookups_Blotted].[dbo].[EMISMedicalDictionary] b on a.medcodeid = b.medcodeid
+join [CPRD_Lookups_Blotted].[dbo].[NumUnit] e on e.numunitid = a.numunitid
+join [CPRD_Blotted].[dbo].[Patient] c on a.patid = c.patid
+join [CPRD_Blotted].[dbo].[Practice] d on c.pracid = d.pracid
+where a.medcodeid in 
+('258297014',	
+'258298016',
+'499600012',
+'1227407014',	
+'203251000006119',
+'301581000006117',
+'1061061000000114',	
+'1822111000006119',	
+'1890971000006115',	
+'2337391000000118',	
+'2362661000000113',
+'3532361000006114',	
+'3532371000006119',	
+'3532381000006116',	
+'3532391000006118',	
+'4078821000006110',	
+'4078831000006113',	
+'6564621000006116',	
+'8323551000006111',	
+'8323561000006113',	
+'8411821000006115') 	
+and (obsdate between '2000-01-01' and '2018-12-31') 
+and gender = 1 
+
+
+DELETE FROM ##psa_tests
+WHERE patid NOT IN (SELECT patid FROM kc_psa.all_men_cancer);
+
+-- remove psa tests that happen before kc_start_date
+DELETE FROM a
+FROM ##psa_tests a
+join kc_psa.all_men_cancer b on a.patid = b.patid 
+where psa_date < kc_start_date2;
+
+--remove psa tests that happen after kc_end_date 
+DELETE FROM a
+FROM ##psa_tests a
+join kc_psa.all_men_cancer b on a.patid = b.patid 
+where psa_date > kc_end_date2;
+
+-- add in ages -- in R the population age range is done by year 
+drop table ##psa_tests_updated;
+SELECT *, DATEDIFF(year, kc_birthday, psa_date) as age_psa1
+into ##psa_tests_updated
+from ##psa_tests;
+
+drop table ##psa_tests;
+
+ALTER TABLE ##psa_tests_updated
+ADD age_range_psa AS CASE 
+    WHEN age_psa1 < 18 THEN '<18'
+    WHEN age_psa1 BETWEEN 18 AND 29 THEN '18-29'
+    WHEN age_psa1 BETWEEN 30 AND 39 THEN '30-39'
+    WHEN age_psa1 BETWEEN 40 AND 49 THEN '40-49'
+    WHEN age_psa1 BETWEEN 50 AND 59 THEN '50-59'
+    WHEN age_psa1 BETWEEN 60 AND 69 THEN '60-69'
+    WHEN age_psa1 BETWEEN 70 AND 79 THEN '70-79'
+    WHEN age_psa1 BETWEEN 80 AND 89 THEN '80-89'
+    ELSE '90+'
+END;
+
+--END WITH THESE 
+SELECT top 100 * from ##psa_tests_updated;
+SELECT top 10 * from ##kc_all_men;
+
+----DUPLICATES!!!! - there are no more duplicates after the rule 
+SELECT patid, psa_date, COUNT(*) as num_entries
+FROM ##psa_tests_updated
+GROUP BY patid, psa_date
+HAVING COUNT(*) > 1;
+
+SELECT count (*) from ##psa_tests_updated;
+SELECT count (*) from ##psa_tests_updated;
+SELECT * From ##psa_tests_updated 
+order by 1, 4;
+
+SELECT * from ##psa_tests_updated where patid = '248382450644'
+order by 4;
+
+;WITH RankedTests AS (
     SELECT
-        patid, yob, pracid, age_psa1, above_ref_thresh, value, 
-        psa_date,
-        obsdate,
-        term,
-        dayss, symptom,
-        ROW_NUMBER() OVER (
-            PARTITION BY patid, obsdate, term
-            ORDER BY dayss
-        ) AS rank
+        *,
+        ROW_NUMBER() OVER(PARTITION BY patid, psa_date ORDER BY value) AS rn,
+        ROW_NUMBER() OVER(PARTITION BY patid, psa_date ORDER BY NEWID()) AS random_order,
+        COUNT(*) OVER(PARTITION BY patid, psa_date) AS cnt
     FROM
-        [CPRD_Blotted].[kc_psa].[psa_symptoms2]
+        ##psa_tests_updated
 )
-SELECT
-    patid, yob, pracid, age_psa1, above_ref_thresh, value, 
-        psa_date,
-        obsdate,
-        term,
-        dayss, symptom
-	into ##kc_symptoms3
-FROM
-    RankedSymptoms
-WHERE
-    rank = 1
-ORDER BY
-    patid,
-    obsdate,
-    term;
-
-drop table ##kc_symptoms3
-
-SELECT * from ##kc_symptoms4 
-where patid = '13950568'
-
-WITH RankedSymptoms AS (
+,FilteredTests AS (
     SELECT
-        patid, yob, pracid, age_psa1, above_ref_thresh, value, 
-        psa_date, obsdate, term, dayss, symptom,
-        ROW_NUMBER() OVER (
-            PARTITION BY patid, psa_date
-            ORDER BY ABS(DATEDIFF(day, obsdate, psa_date)) ASC
-        ) AS rank
-    FROM
-        [CPRD_Blotted].[kc_psa].[psa_symptoms2]
-    WHERE
-        DATEDIFF(day, obsdate, psa_date) BETWEEN 0 AND 90
+        *,
+        CASE
+            WHEN cnt = 3 AND rn = 2 THEN 1
+            WHEN cnt != 3 AND random_order = 1 THEN 1
+            ELSE 0
+        END AS IsSelected
+    FROM RankedTests
 )
-SELECT
-    patid, yob, pracid, age_psa1, above_ref_thresh, value, 
-    psa_date, obsdate, term, dayss, symptom
-INTO ##kc_symptoms4
-FROM
-    RankedSymptoms
-WHERE
-    rank = 1
-ORDER BY
-    patid, psa_date, term;
+DELETE FROM FilteredTests
+WHERE IsSelected = 0;
 
-SELECT * From   [CPRD_Blotted].[kc_psa].[psa_symptoms2]
-order by 1
+--ADD NICE REFERAAL THRESHOLD 
+drop table ##psa_tests_updated1;
+SELECT
+  patid,
+  yob,
+  pracid,
+  psa_date,
+  value,
+  kc_birthday,
+  age_psa1,
+  CASE 
+    WHEN age_psa1 < 40 AND value > 2.5 THEN
+      1
+    WHEN age_psa1 < 40 AND value <= 2.5 THEN
+      0
+    WHEN age_psa1 BETWEEN 40 AND 49 AND value > 2.5 THEN
+      1
+    WHEN age_psa1 BETWEEN 50 AND 59 AND value > 3.5 THEN
+      1
+    WHEN age_psa1 BETWEEN 60 AND 69 AND value > 4.5 THEN
+      1
+    WHEN age_psa1 >= 70 AND value > 6.5 THEN
+      1
+    ELSE
+      0
+  END AS above_ref_thresh
+  into ##psa_tests_updated1
+FROM
+  ##psa_tests_updated;
+
+drop table ##psa_tests_updated;
+
+SELECT * From ##psa_tests_updated1
+order by 1,psa_date;
+
+SELECT count (*) from ##psa_tests_updated1;
+SELECT count (distinct pracid) from ##kc_all_men;
+SELECT count (distinct patid) from ##psa_tests_updated1;
+
+--------------------------------------------------------------------------------
+-- I) MATERIALISE “overall” tables 
+--------------------------------------------------------------------------------
+
+drop table  kc_psa.all_men_overall;
+SELECT * 
+into kc_psa.all_men_overall
+from ##kc_all_men;
+
+--------------------------------------------------------------------------------
+-- J) CREATE FINAL TABLE 2: kc_psa.psa_tests_overall1 
+--------------------------------------------------------------------------------
+
+drop table kc_psa.psa_tests_overall1;
+SELECT * 
+into kc_psa.psa_tests_overall1
+from ##psa_tests_updated1;
+
+--10,235,805
+SELECT count (*) from kc_psa.all_men_cancer;
+SELECT count (*) from kc_psa.psa_tests_overall1;
+
+-- END: final two tables exist:
+--   kc_psa.all_men_cancer
+--   kc_psa.psa_tests_overall1
