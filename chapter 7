@@ -1,0 +1,451 @@
+# ============================================================
+# Data prep for joint model
+# Source: psa_tests_first from chapter 6 
+# ============================================================
+
+# --- First PSA per patient (from psa_tests_first) ---
+psa_first <- psa_tests_first %>%
+  arrange(patid, psa_date) %>%   # order by patient then test date
+  group_by(patid) %>%
+  slice(1) %>%                   # keep the first row per patient
+  ungroup()
+
+# Restrict cohort to study window (calendar time)
+psa_kap_first <- psa_first %>%
+  filter(psa_date >= as.Date("2000-01-01") & psa_date <= as.Date("2018-12-31")) # 1,581,939
+
+# --- Derive age at first PSA (age_psa) ---
+# (Note: library calls ideally live at the top of a script, but leaving as-is.)
+library(dplyr)
+library(lubridate)
+
+psa_kap_first <- psa_kap_first %>%
+  mutate(
+    age_psa = as.numeric(floor(time_length(interval(kc_birthday, psa_date), "years")))
+  )
+
+# Keep age-eligible cohort
+psa_kap_first <- psa_kap_first %>%
+  filter(age_psa >= 40 & age_psa <= 90) # 1,500,014 patients
+
+# Quick QC summaries
+summary(psa_kap_first$value)
+summary(psa_kap_first)
+
+# --- Merge in CPRD final covariates / follow-up dates ---
+psa_kap_first <- psa_kap_first %>%
+  left_join(CPRD_final, by = c("patid", "pracid", "yob", "kc_birthday"))
+
+# --- Restrict to patients whose FIRST PSA falls within follow-up window ---
+# keep only tests within each patient’s follow-up window
+library(dplyr)
+
+psa_kap_first1 <- psa_kap_first %>%
+  filter(!is.na(enterdate), !is.na(enddate),
+         psa_date >= enterdate,
+         psa_date <= enddate) ## 1,389,569
+
+# Save intermediate datasets
+saveRDS(psa_kap_first1, "psa_kap_first1.rds")
+saveRDS(a_psatest, "a_psatest.rds")
+
+# --- Build longitudinal dataset for JM: keep all PSA tests for eligible patients ---
+data_forjm <- a_psatest %>%
+  semi_join(psa_kap_first1 %>% select(patid), by = "patid") ## 3,590,684
+
+# --- Require at least 2 PSA tests per patient ---
+jmdata <- data_forjm %>%
+  group_by(patid) %>%
+  mutate(num_psa = n_distinct(psa_date)) %>%   # or n() if you want to count rows
+  ungroup() %>%
+  filter(num_psa >= 2)
+
+n_distinct(jmdata$patid)
+
+# ============================================================
+# Joint modelling prep
+# ============================================================
+
+# Number distinct patids (age 40–90, at least 2 PSA tests)
+length(unique(jmdata$patid)) # 690035
+
+# --- Create time variable for LME/Cox components ---
+# Ensure PSA date is Date
+jmdata$psa_date <- as.Date(jmdata$psa_date)
+
+# Define exit date as earliest of diagnosis or end of follow-up
+jmdata <- jmdata %>%
+  mutate(
+    ex_date = pmin(first_diagnosis1, enddate, na.rm = TRUE)
+  )
+jmdata$ex_date <- as.Date(jmdata$ex_date)
+
+# Time to event/censoring from PSA date (years)
+jmdata$time <- as.numeric(difftime(jmdata$ex_date, jmdata$psa_date, units = "days")) / 365.25
+
+# Ensure correct variable types for modelling
+jmdata$prostate_cancer <- as.factor(jmdata$prostate_cancer)
+jmdata$patid <- as.character(jmdata$patid)
+jmdata$age_psa <- as.numeric(jmdata$age_psa)
+jmdata$first_diagnosis1 <- as.Date(jmdata$first_diagnosis1)
+
+# --- Time since first PSA (longitudinal time variable) ---
+jmdata <- jmdata %>%
+  group_by(patid) %>%
+  arrange(psa_date) %>%  # Ensure data is sorted by date within each patient
+  mutate(time_from_first_psa = as.numeric(difftime(psa_date, first(psa_date), units = "days")) / 365.25) %>%
+  ungroup()
+
+# Log-transform PSA
+jmdata$log_psa <- log(jmdata$value1)
+
+# Baseline age at first PSA (years)
+jmdata <- jmdata %>%
+  group_by(patid) %>%
+  mutate(age_first_psa = as.numeric(difftime(min(psa_date, na.rm = TRUE), kc_birthday, units = "days")) / 365.25) %>%
+  ungroup()
+
+# Sanity check a specific patient
+check <- jmdata %>%
+  filter(patid == 58630450092)
+
+# --- Minimal modelling dataset (selected variables) ---
+jmdata_small <- jmdata %>%
+  select(
+    patid,
+    time_from_first_psa,   # longitudinal time variable
+    log_psa,               # longitudinal outcome
+    psa_date,              # PSA date
+    age_first_psa,         # baseline covariate
+    time,                  # time-to-event/censoring (years)
+    prostate_cancer,
+    gleason
+  )
+
+# ============================================================
+# Region linkage + train/validate splits
+# ============================================================
+
+# NOTE: these read.csv() calls will only work if paths exist locally
+jmdata_small <- read.csv("RDrive/BLOTTED/Pradeep/ForKiana/jmdata_small.csv")
+region <- read.csv("RDrive/BLOTTED/Pradeep/ForKiana/region1.csv")
+
+# Require >=3 PSA tests for “three-test” datasets
+validate_three <- validate_three %>%
+  group_by(patid) %>%
+  mutate(num_psa = n_distinct(psa_date)) %>%   # or n() if you want to count rows
+  ungroup() %>%
+  filter(num_psa >= 3)
+
+# Load existing splits / datasets
+train <- readRDS("train.rds")
+validate <- readRDS("validate.rds")
+
+train_three_data2 <- qread("train_three_data2.qs")
+
+# Harmonise ID type for joins
+region <- region %>%
+  mutate(patid = as.character(patid))
+
+train_three_data <- train_three_data %>%
+  mutate(patid = as.character(patid))
+
+# Join region to JM dataset
+jmdata_three <- jmdata_three %>%
+  left_join(region, by = "patid")
+
+summary(jmdata_small2)
+
+jmdata_small2 <- jmdata_small %>%
+  left_join(region, by = "patid")
+
+# Keep / exclude regions (coding here suggests region is stored as character numbers)
+library(dplyr)
+
+keep_regions <- c("9", "8", "7", "6", "4")
+
+train_three <- jmdata_three %>%
+  filter(region %in% keep_regions)
+
+# Validation: keep everyone NOT in keep_regions and NOT missing region
+validate_three <- validate %>%
+  filter(!(region %in% keep_regions | is.na(region)))
+
+summary(train_three)
+summary(validate_three)
+
+# Save splits
+saveRDS(train_three, "train_three.rds")
+saveRDS(validate, "validate.rds")
+
+# ============================================================
+# Sampling for computation
+# ============================================================
+
+# NOTE: qs is used for fast serialization
+library(qs)
+set.seed(380)  # reproducible sampling
+
+# Sample 80,000 unique patients from training set
+sp80_three3 <- sample(unique(train_three$patid), 80000)
+
+# Subset to those patients
+train_three_data3 <- train_three[train_three$patid %in% sp80_three3, ]
+
+# Save and reload (NOTE: you reload train_three_data2, not train_three_data3)
+qsave(train_three_data3, "train_three_data3.qs", preset = "high")
+train_three_data2 <- qread("train_three_data2.qs")
+
+# Overlap check between patient samples
+length(intersect(train_three_data3$patid, train_three_data2$patid))
+
+# ============================================================
+# Longitudinal submodel (LME)
+# ============================================================
+
+library(nlme)
+library(splines)
+
+lme2_train_three <- lme(
+  fixed   = log_psa ~ ns(time_from_first_psa, 2, B = c(0, 18.8)) + age_first_psa,
+  data    = train_three_data2,
+  random  = list(
+    patid = pdDiag(form = ~ ns(time_from_first_psa, 2, B = c(0, 18.8)))),
+  control = lmeControl(opt = "optim")
+)
+
+summary(lme2_train_three)
+
+# Comparator model without spline
+lme2_train_three_nospline <- lme(
+  fixed   = log_psa ~ time_from_first_psa + age_first_psa,
+  data    = train_three_data2,
+  random  = ~ time_from_first_psa | patid,
+  control = lmeControl(opt = "optim")
+)
+
+summary(lme2_train_three_nospline)
+
+# ============================================================
+# Survival submodel (Cox)
+# ============================================================
+
+library(dplyr)
+library(survival)
+
+# One row per patient at baseline (first PSA date)
+cox_train_three2 <- train_three_data2 %>%
+  group_by(patid) %>%
+  filter(psa_date == min(psa_date)) %>%
+  ungroup() %>%
+  mutate(
+    time_to_event = time,  # from first PSA to cancer/end of follow-up
+    event = prostate_cancer
+  ) %>%
+  select(patid, time, event, age_first_psa, log_psa)
+
+# Ensure event is numeric 0/1 for Surv()
+cox_train_three2$event <- as.integer(as.character(cox_train_three2$event))
+
+# Fit Cox model
+cox_model_train_three <- coxph(
+  Surv(time, event) ~ age_first_psa,
+  data = cox_train_three2
+)
+
+# ============================================================
+# Joint model (JMbayes2)
+# ============================================================
+
+
+# - lme3_train_three
+# - cox_model_train_three3
+library(JMbayes2)
+
+start_time <- Sys.time()
+
+jmtrain3_three_slope <- jm(
+  Mixed_objects = lme3_train_three,
+  Surv_object = cox_model_train_three3,
+  time_var = "time_from_first_psa",
+  functional_forms = ~ value(log_psa) + slope(log_psa)
+)
+
+summary(jmtrain3_three_slope)
+
+# Save fitted joint model
+qsave(jmtrain3_three_slope, "jmtrain3_three_slope.qs", preset = "high")
+
+end_time <- Sys.time()
+print(end_time - start_time)
+
+# ============================================================
+# Discrimination (time-varying ROC / AUC)
+# ============================================================
+
+validation_20 <- qread("validation_20.qs")
+
+# Tstart = 1, horizon = 2
+start_time <- Sys.time()
+roc3_T1_H2 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 1, Dt = 2, cores = 10)
+saveRDS(roc3_T1_H2, "roc3_T1_H2.rds")
+end_time <- Sys.time()
+timeroc <- as.numeric(difftime(end_time, start_time, units = "mins"))
+
+# Tstart = 1, horizon = 4
+start_time <- Sys.time()
+roc3_T1_H4 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 1, Dt = 4, cores = 10)
+saveRDS(roc3_T1_H4, "roc3_T1_H4.rds")
+
+# Tstart = 1, horizon = 10
+roc3_T1_H10 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 1, Dt = 10, cores = 10)
+saveRDS(roc3_T1_H10, "roc3_T1_H10.rds")
+
+# Tstart = 3, horizon = 2
+roc3_T3_H2 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 3, Dt = 2, cores = 10)
+saveRDS(roc3_T3_H2, "roc3_T3_H2.rds")
+
+# Tstart = 3, horizon = 4
+roc3_T3_H4 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 3, Dt = 4, cores = 10)
+saveRDS(roc3_T3_H4, "roc3_T3_H4.rds")
+
+# Tstart = 3, horizon = 10
+roc3_T3_H10 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 3, Dt = 10, cores = 10)
+saveRDS(roc3_T3_H10, "roc3_T3_H10.rds")
+
+# Tstart = 5, horizon = 10
+roc3_T5_H10 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 5, Dt = 10, cores = 10)
+saveRDS(roc3_T5_H10, "roc3_T5_H10.rds")
+
+# Tstart = 5, horizon = 2
+roc3_T5_H2 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 5, Dt = 2, cores = 10)
+saveRDS(roc3_T5_H2, "roc3_T5_H2.rds")
+
+# Tstart = 5, horizon = 4
+roc3_T5_H4 <- tvROC(jmtrain3_three_slope, newdata = validation_20, Tstart = 5, Dt = 4, cores = 10)
+saveRDS(roc3_T5_H4, "roc3_T5_H4.rds")
+
+# ============================================================
+# Calibration
+# ============================================================
+
+start_time <- Sys.time()
+calibration_plot(jmtrain3_three_slope, newdata = validation_20, Tstart = 3, Dt = 4, cores = 10)
+end_time <- Sys.time()
+timecal <- as.numeric(difftime(end_time, start_time, units = "mins"))
+
+# ============================================================
+# Baseline Cox model comparisons
+# ============================================================
+
+summary(cox_train_three2)
+
+# Cox model with baseline PSA
+cox_base <- coxph(
+  Surv(time, event) ~ log_psa + age_first_psa,
+  data = cox_train_three2
+)
+
+# Baseline validation dataset (one row per patient at first PSA)
+baseline_val <- validation_80 %>%
+  group_by(patid) %>%
+  slice_min(psa_date, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(
+    event = as.integer(prostate_cancer %in% c(1, "1", TRUE, "TRUE")),
+    time  = as.numeric(time)
+  )
+
+# ============================================================
+# Trajectory plots
+# ============================================================
+
+# Sample patients with at least 3 PSA tests to plot trajectories
+sampled_trajectories <- train_three_data2 %>%
+  group_by(patid) %>%
+  filter(n() >= 3) %>%
+  slice_sample(n = 1) %>%  # pick one row per patient
+  ungroup() %>%
+  slice_sample(n = 50)     # sample 50 unique patients
+
+# Join back to get all PSA tests for selected patients
+selected_patids <- unique(sampled_trajectories$patid)
+trajectory_data <- train_three_data2 %>%
+  filter(patid %in% selected_patids)
+
+# Plot trajectories (NOTE: uses validation_80 rather than trajectory_data)
+ggplot(validation_80, aes(x = time_from_first_psa, y = log_psa, group = patid, color = prostate_cancer)) +
+  geom_line(alpha = 0.4) +
+  labs(
+    title = "Individual log(PSA) Trajectories by Event Status",
+    x = "Time since first PSA (years)",
+    y = "log(PSA)",
+    color = "Prostate Cancer Diagnosis"
+  ) +
+  scale_color_manual(values = c("No" = "steelblue", "Yes" = "firebrick")) +
+  theme_minimal()
+
+# ============================================================
+# Plot with 16 individuals (faceted)
+# ============================================================
+
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+
+# Prepare time since first PSA per patient (years)
+df_prepped <- train_three_data2 %>%
+  mutate(psa_date = as.Date(psa_date)) %>%
+  group_by(patid) %>%
+  mutate(
+    first_date = min(psa_date, na.rm = TRUE),
+    time_years = as.numeric(difftime(psa_date, first_date, units = "days")) / 365.25
+  ) %>%
+  ungroup() %>%
+  mutate(
+    diagnosis = if_else(prostate_cancer == 1, "Prostate cancer", "No cancer"),
+    diagnosis = factor(diagnosis, levels = c("Prostate cancer", "No cancer"))
+  )
+
+# Pick 16 patients (at most 2 with cancer)
+set.seed(123)
+
+cancer_ids   <- df_prepped %>% filter(prostate_cancer == 1) %>% pull(patid) %>% unique()
+nocancer_ids <- df_prepped %>% filter(prostate_cancer == 0) %>% pull(patid) %>% unique()
+
+n_cancer_to_take <- min(2, length(cancer_ids))
+picked_cancer    <- sample(cancer_ids, n_cancer_to_take)
+picked_nocancer  <- sample(nocancer_ids, 16 - n_cancer_to_take)
+picked_ids <- c(picked_cancer, picked_nocancer)
+
+df_plot <- df_prepped %>%
+  filter(patid %in% picked_ids)
+
+# Create display labels Patient 1..16
+unique_ids <- unique(df_plot$patid)
+id_labels <- paste("Patient", seq_along(unique_ids))
+names(id_labels) <- unique_ids
+
+df_plot <- df_plot %>%
+  mutate(patient_label = factor(patid, levels = unique_ids, labels = id_labels))
+
+# Plot
+ggplot(df_plot, aes(x = time_years, y = log_psa, colour = diagnosis, group = patid)) +
+  geom_point(size = 1.5, alpha = 0.8) +
+  geom_line(linewidth = 0.7) +
+  facet_wrap(~ patient_label, ncol = 4, scales = "free_x") +
+  scale_colour_manual(
+    values = c("Prostate cancer" = "red", "No cancer" = "steelblue"),
+    name = "Diagnosis"
+  ) +
+  labs(
+    x = "Time since first PSA (years)",
+    y = "log(PSA)"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    strip.background   = element_rect(fill = "white"),
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position    = "bottom"
+  )
